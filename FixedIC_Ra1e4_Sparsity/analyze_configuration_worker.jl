@@ -25,12 +25,14 @@ function parse_arguments(arguments)
         "timeout_seconds" => 14 * 24 * 60 * 60,
         "expected_updates" => FIXED_SPARSITY_UPDATES,
         "retry_failed" => false,
+        "analysis_name" => "analysis",
+        "extension_experiment_id" => nothing,
     )
     index = 1
     while index <= length(arguments)
         argument = arguments[index]
         if argument == "--help"
-            println("Usage: analyze_configuration_worker.jl --experiment-id ID --config NAME --strength VALUE [--strength VALUE ...] [--results-dir PATH] [--poll-seconds N] [--timeout-seconds N]")
+            println("Usage: analyze_configuration_worker.jl --experiment-id ID --config NAME --strength VALUE [--strength VALUE ...] [--results-dir PATH] [--poll-seconds N] [--timeout-seconds N] [--analysis-name NAME] [--extension-experiment-id ID]")
             return nothing
         elseif argument == "--retry-failed"
             values["retry_failed"] = true
@@ -53,6 +55,19 @@ function parse_arguments(arguments)
     strengths = unique(Float64.(values["strengths"]))
     isempty(strengths) && error("At least one --strength is required.")
     all(strength -> isfinite(strength) && strength > 0, strengths) || error("Strengths must be finite and positive.")
+    analysis_name = string(values["analysis_name"])
+    occursin(r"^analysis[A-Za-z0-9_-]*$", analysis_name) || error(
+        "--analysis-name must start with 'analysis' and contain only letters, digits, underscores, and hyphens.",
+    )
+    configuration_name = normalize_configuration(values["config"])
+    extension_experiment_id = isnothing(values["extension_experiment_id"]) ? nothing :
+        normalize_experiment_id(values["extension_experiment_id"])
+    if !isnothing(extension_experiment_id)
+        analysis_name == "analysis" && error("--extension-experiment-id requires a separate --analysis-name.")
+        haskey(FIXED_SPARSITY_EXTENSION_GRIDS, configuration_name) || error(
+            "--extension-experiment-id needs a configuration with an extension grid.",
+        )
+    end
     return (
         experiment_id = normalize_experiment_id(values["experiment_id"]),
         configuration = normalize_configuration(values["config"]),
@@ -62,12 +77,22 @@ function parse_arguments(arguments)
         timeout_seconds = parse(Int, string(values["timeout_seconds"])),
         expected_updates = parse(Int, string(values["expected_updates"])),
         retry_failed = Bool(values["retry_failed"]),
+        analysis_name,
+        extension_experiment_id,
     )
+end
+
+# Extension strengths may live in a different experiment than the original grid
+# (--extension-experiment-id, used for growl-gc).
+function run_experiment_id(options, strength)
+    isnothing(options.extension_experiment_id) && return options.experiment_id
+    extension = Float64.(collect(FIXED_SPARSITY_EXTENSION_GRIDS[options.configuration]))
+    return Float64(strength) in extension ? options.extension_experiment_id : options.experiment_id
 end
 
 function wait_for_runs(options)
     jobs = [
-        job_for(options.experiment_id, options.configuration, strength, replicate; updates = options.expected_updates)
+        job_for(run_experiment_id(options, strength), options.configuration, strength, replicate; updates = options.expected_updates)
         for strength in options.strengths for replicate in FIXED_SPARSITY_REPLICATES
     ]
     deadline = time() + options.timeout_seconds
@@ -131,7 +156,7 @@ function load_run_records(options, job)
     config = normalize_archive_dict(loaded_config["config"])
     checks = (
         Symbol(config[:experiment]) === :fixed_sparsity_regularizer_comparison,
-        string(config[:experiment_id]) == options.experiment_id,
+        string(config[:experiment_id]) == job.experiment_id,
         string(config[:configuration]) == job.configuration,
         Symbol(config[:method]) === job.method,
         Bool(config[:group_channels]) == job.group_channels,
@@ -521,7 +546,7 @@ function clear_selected_candidate_test!(output)
 end
 
 function analyze_completed_runs(options, jobs)
-    output = analysis_directory(options.results_root, options.experiment_id, options.configuration)
+    output = analysis_directory(options.results_root, options.experiment_id, options.configuration, options.analysis_name)
     mkpath(output)
     records = reduce(vcat, (load_run_records(options, job) for job in jobs); init = Dict{Symbol, Any}[])
     strengths = observed_strengths(records)
@@ -551,9 +576,10 @@ function analyze_completed_runs(options, jobs)
     legacy_data_path = joinpath(output, "pareto_points.jld2")
     isfile(legacy_data_path) && rm(legacy_data_path; force = true)
     write_status!(
-        analysis_status_path(options.results_root, options.experiment_id, options.configuration);
+        analysis_status_path(options.results_root, options.experiment_id, options.configuration, options.analysis_name);
         state = :complete,
         experiment_id = options.experiment_id,
+        extension_experiment_id = options.extension_experiment_id,
         configuration = options.configuration,
         regularization_strengths = strengths,
         point_count = length(records),
@@ -580,7 +606,7 @@ end
 function analysis_main(arguments = ARGS)
     options = parse_arguments(arguments)
     isnothing(options) && return nothing
-    status = analysis_status_path(options.results_root, options.experiment_id, options.configuration)
+    status = analysis_status_path(options.results_root, options.experiment_id, options.configuration, options.analysis_name)
     try
         write_status!(status; state = :waiting, experiment_id = options.experiment_id,
                       configuration = options.configuration,

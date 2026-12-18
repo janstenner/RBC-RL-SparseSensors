@@ -16,6 +16,8 @@ declare -a explicit_thresholds=()
 preview=false
 analysis_only=false
 retry_failed=false
+extension=false
+extension_experiment_id=""
 planned=0
 submitted=0
 skipped=0
@@ -43,6 +45,16 @@ Options:
   --preview             Print all planned sessions without writing or launching.
   --analysis-only       Start only the selected analysis/wait worker(s).
   --retry-failed        Permit training workers to resume failed runs.
+  --extension           Baseline extension for an existing experiment (requires
+                        --experiment-id): train only the strengths of the
+                        extension grid (Group Lasso/GrOWL) and pool them with
+                        the original grid in <config>/analysis_extended. The
+                        paper <config>/analysis directories stay untouched.
+  --extension-experiment-id ID
+                        With --extension --analysis-only: take the extension
+                        strengths from experiment ID and the original grid
+                        from --experiment-id (used for growl-gc, whose original
+                        runs live in a separate experiment).
   --results-dir PATH    Override the Varying-IC sparsity result root.
   --openblas-threads N  OpenBLAS threads per worker (default: 3).
   --omp-threads N       OpenMP threads per worker (default: 1).
@@ -90,6 +102,12 @@ while (($#)); do
         --preview) preview=true ;;
         --analysis-only) analysis_only=true ;;
         --retry-failed) retry_failed=true ;;
+        --extension) extension=true ;;
+        --extension-experiment-id)
+            (($# >= 2)) || { echo "Missing value after --extension-experiment-id." >&2; exit 2; }
+            extension_experiment_id="$2"
+            shift
+            ;;
         --help) usage; exit 0 ;;
         *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -105,6 +123,30 @@ export OMP_NUM_THREADS="${omp_threads}"
     echo "--analysis-only requires --experiment-id so the existing runs can be located." >&2
     exit 2
 }
+if [[ -n "${extension_experiment_id}" ]]; then
+    [[ "${extension}" == true && "${analysis_only}" == true ]] || {
+        echo "--extension-experiment-id requires --extension and --analysis-only." >&2
+        exit 2
+    }
+    [[ -d "${results_directory}/${extension_experiment_id}" ]] || {
+        echo "Experiment directory ${results_directory}/${extension_experiment_id} does not exist." >&2
+        exit 2
+    }
+fi
+if [[ "${extension}" == true ]]; then
+    [[ -n "${experiment_id}" ]] || {
+        echo "--extension requires --experiment-id of the existing experiment." >&2
+        exit 2
+    }
+    ((${#explicit_strengths[@]} == 0 && ${#explicit_thresholds[@]} == 0)) || {
+        echo "--extension uses the configured extension grid; omit --strength and --threshold." >&2
+        exit 2
+    }
+    [[ -d "${results_directory}/${experiment_id}" ]] || {
+        echo "Experiment directory ${results_directory}/${experiment_id} does not exist." >&2
+        exit 2
+    }
+fi
 [[ "${configuration_selection}" != all || ${#explicit_thresholds[@]} -eq 0 ]] || {
     echo "Explicit --threshold values require exactly one --config." >&2
     exit 2
@@ -121,6 +163,7 @@ if [[ "${preview}" == false ]]; then
 fi
 
 variant_arguments=(--print-variants --config "${configuration_selection}")
+[[ "${extension}" == false ]] || variant_arguments+=(--extension)
 for strength in "${explicit_strengths[@]}"; do
     variant_arguments+=(--strength "${strength}")
 done
@@ -132,14 +175,22 @@ mapfile -t variant_rows <<< "${variant_output}"
 ((${#variant_rows[@]} > 0)) || { echo "No Varying-IC sparsity variants selected." >&2; exit 2; }
 
 declare -A strengths_by_configuration=()
+declare -A train_strengths_by_configuration=()
+declare -A extension_thresholds_by_configuration=()
 selected_configurations=()
 for row in "${variant_rows[@]}"; do
-    IFS=$'\t' read -r configuration strength <<< "${row}"
+    # Optional third column (extension mode): train or pool (original strength, analysis only).
+    # Optional fourth column: comma-separated custom thresholds the original launch used.
+    IFS=$'\t' read -r configuration strength role custom_thresholds <<< "${row}"
+    extension_thresholds_by_configuration[${configuration}]="${custom_thresholds//,/ }"
     if [[ -z "${strengths_by_configuration[${configuration}]+x}" ]]; then
         selected_configurations+=("${configuration}")
         strengths_by_configuration[${configuration}]="${strength}"
     else
         strengths_by_configuration[${configuration}]+=" ${strength}"
+    fi
+    if [[ "${role:-train}" == train ]]; then
+        train_strengths_by_configuration[${configuration}]+=" ${strength}"
     fi
 done
 
@@ -149,6 +200,7 @@ log_directory="${launch_directory}/logs"
 job_manifest="${launch_directory}/jobs.tsv"
 
 manifest_arguments=(--output "${launch_directory}/study_manifest.jld2" --experiment-id "${experiment_id}" --config "${configuration_selection}" --results-dir "${results_directory}")
+[[ "${extension}" == false ]] || manifest_arguments+=(--extension)
 for strength in "${explicit_strengths[@]}"; do
     manifest_arguments+=(--strength "${strength}")
 done
@@ -207,8 +259,9 @@ start_session() {
 
 for configuration in "${selected_configurations[@]}"; do
     read -r -a strengths <<< "${strengths_by_configuration[${configuration}]}"
+    read -r -a train_strengths <<< "${train_strengths_by_configuration[${configuration}]:-}"
     configuration_tag="${configuration//-/_}"
-    for strength in "${strengths[@]}"; do
+    for strength in "${train_strengths[@]}"; do
         strength_session_tag="$(safe_tag "${strength}")"
         if [[ "${analysis_only}" == false ]]; then
             for replicate in 1 2 3; do
@@ -222,12 +275,16 @@ for configuration in "${selected_configurations[@]}"; do
                 for threshold in "${explicit_thresholds[@]}"; do
                     command+=(--threshold "${threshold}")
                 done
+                for threshold in ${extension_thresholds_by_configuration[${configuration}]:-}; do
+                    command+=(--threshold "${threshold}")
+                done
                 [[ "${retry_failed}" == false ]] || command+=(--retry-failed)
                 start_session "${session}" training "${configuration}" "${strength}" "${replicate}" "${command[@]}"
             done
         fi
     done
     session="vs_${experiment_id}_${configuration_tag}_analyze"
+    [[ "${extension}" == false ]] || session+="_ext"
     analysis_command=(
         "${julia_binary}" --startup-file=no "--project=${project_root}" "${analysis_worker}"
         --experiment-id "${experiment_id}" --config "${configuration}" --results-dir "${results_directory}"
@@ -236,6 +293,8 @@ for configuration in "${selected_configurations[@]}"; do
         analysis_command+=(--strength "${strength}")
     done
     [[ "${retry_failed}" == false ]] || analysis_command+=(--retry-failed)
+    [[ "${extension}" == false ]] || analysis_command+=(--analysis-name analysis_extended)
+    [[ -z "${extension_experiment_id}" ]] || analysis_command+=(--extension-experiment-id "${extension_experiment_id}")
     start_session "${session}" analysis "${configuration}" "${strengths[*]}" 0 "${analysis_command[@]}"
 done
 
@@ -256,6 +315,8 @@ mv "${job_manifest}.tmp" "${job_manifest}"
     echo "explicit_thresholds=${explicit_thresholds[*]}"
     echo "analysis_only=${analysis_only}"
     echo "retry_failed=${retry_failed}"
+    echo "extension=${extension}"
+    echo "extension_experiment_id=${extension_experiment_id}"
     echo "openblas_threads=${openblas_threads}"
     echo "omp_threads=${omp_threads}"
     echo "planned_sessions=${planned}"

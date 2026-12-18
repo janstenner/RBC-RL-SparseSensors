@@ -168,8 +168,12 @@ file_sha256(path) = open(path, "r") do io
     bytes2hex(SHA.sha256(io))
 end
 
+# The extended-grid analysis (additional strengths for some baselines) contains
+# all original strengths as well and supersedes the original analysis when present.
 function analysis_paths(options, configuration)
-    root = analysis_directory(options.results_root, options.experiment_id, configuration)
+    extended = analysis_directory(options.results_root, options.experiment_id, configuration, "analysis_extended")
+    root = isfile(joinpath(extended, "status.jld2")) ? extended :
+        analysis_directory(options.results_root, options.experiment_id, configuration)
     return (;
         root,
         status = joinpath(root, "status.jld2"),

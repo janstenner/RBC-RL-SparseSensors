@@ -8,7 +8,8 @@ function usage(io::IO = stdout)
         Usage:
           julia --project=. MAT_Stability/run_worker.jl \\
               --protocol fixed|varying --replicate 1:5 \\
-              --config python_like|modified_half|modified_full [options]
+              --config python_like|modified_value_branch|modified_attention_order|
+                       modified_half|modified_full [options]
 
         Options:
           --episodes N       Override the protocol default (2000 fixed, 4000 varying).

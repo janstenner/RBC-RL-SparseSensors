@@ -11,6 +11,7 @@ function usage(io::IO = stdout)
 
         Options:
           --protocol all|fixed|varying  Default: all.
+          --configs LIST                Comma-separated configurations or all (default).
           --results-dir PATH            Default: MAT_Stability/results.
           --dry-run                     Plan zero-episode verification workers.
           --preview                     Inspect without persisting the frozen run plan.
@@ -24,6 +25,7 @@ function parse_arguments(arguments)
     options = Dict{String, Any}(
         "jobs_file" => nothing,
         "protocol" => "all",
+        "configs" => "all",
         "results_dir" => MATStabilityExperiment.DEFAULT_RESULTS_DIRECTORY,
         "dry_run" => false,
         "preview" => false,
@@ -57,6 +59,7 @@ function main(arguments = ARGS)
     isnothing(options) && return
     prepared = prepare_jobs(;
         protocol = options["protocol"],
+        configs = options["configs"],
         results_directory = abspath(options["results_dir"]),
         dry_run = options["dry_run"],
         preview = options["preview"],

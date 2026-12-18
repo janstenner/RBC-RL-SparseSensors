@@ -11,15 +11,21 @@ function parse_arguments(arguments)
     thresholds = Float64[]
     results_root = joinpath(@__DIR__, "results")
     print_variants = false
+    extension = false
     index = 1
     while index <= length(arguments)
         argument = arguments[index]
         argument == "--help" && begin
-            println("Usage: prepare_manifest.jl [--print-variants] [--output PATH --experiment-id ID] [--config all|NAME] [--strength VALUE ...] [--threshold VALUE ...] [--results-dir PATH]")
+            println("Usage: prepare_manifest.jl [--print-variants] [--output PATH --experiment-id ID] [--config all|NAME] [--strength VALUE ...] [--threshold VALUE ...] [--results-dir PATH] [--extension]")
             return nothing
         end
         if argument == "--print-variants"
             print_variants = true
+            index += 1
+            continue
+        end
+        if argument == "--extension"
+            extension = true
             index += 1
             continue
         end
@@ -42,12 +48,15 @@ function parse_arguments(arguments)
         end
         index += 2
     end
+    extension && (!isempty(strengths) || !isempty(thresholds)) && error(
+        "--extension uses the configured extension grid and default thresholds; omit --strength and --threshold.",
+    )
     if print_variants
         lowercase(string(selection)) == "all" && !isempty(thresholds) && error(
             "Explicit mask thresholds require exactly one --config.",
         )
         return (; output = nothing, experiment_id = nothing, selection, strengths, thresholds,
-                results_root = abspath(results_root), print_variants)
+                results_root = abspath(results_root), print_variants, extension)
     end
     isnothing(output) && error("--output is required.")
     isnothing(experiment_id) && error("--experiment-id is required.")
@@ -55,12 +64,18 @@ function parse_arguments(arguments)
         "Explicit mask thresholds require exactly one --config.",
     )
     return (; output = abspath(output), experiment_id = normalize_experiment_id(experiment_id),
-            selection, strengths, thresholds, results_root = abspath(results_root), print_variants)
+            selection, strengths, thresholds, results_root = abspath(results_root), print_variants, extension)
 end
 
 function prepare_manifest(options)
-    variants = selected_variants(options.selection, options.strengths)
-    jobs = study_jobs(options.experiment_id, options.selection, options.strengths)
+    variants, jobs = if options.extension
+        trained = [(name = row.name, strength = row.strength) for row in extension_variants(options.selection) if row.train]
+        trained, [job_for(options.experiment_id, variant.name, variant.strength, replicate)
+                  for variant in trained for replicate in FIXED_SPARSITY_REPLICATES]
+    else
+        selected_variants(options.selection, options.strengths),
+        study_jobs(options.experiment_id, options.selection, options.strengths)
+    end
     thresholds = resolved_thresholds(options.thresholds)
     length(unique(job.id for job in jobs)) == length(jobs) || error("Duplicate Fixed-IC sparsity run IDs.")
     length(unique(job.relative_path for job in jobs)) == length(jobs) || error("Duplicate Fixed-IC sparsity run paths.")
@@ -77,6 +92,10 @@ function prepare_manifest(options)
         threshold_importance_mode = :max_input_l1,
         threshold_group_aggregation = :maximum,
         threshold_minimum_active_groups = 1,
+        extension = options.extension,
+        extension_pooled_variants = options.extension ? extension_variants(options.selection) : nothing,
+        extension_threshold_values = options.extension ?
+            Dict(variant.name => extension_thresholds(variant.name) for variant in variants) : nothing,
         variants,
         jobs,
         results_root = options.results_root,
@@ -88,7 +107,14 @@ end
 if abspath(PROGRAM_FILE) == abspath(@__FILE__)
     options = parse_arguments(ARGS)
     if !isnothing(options)
-        if options.print_variants
+        if options.print_variants && options.extension
+            # Third column: train = new extension strength, pool = existing original-grid strength.
+            # Fourth column: comma-separated custom mask thresholds of the original launch (may be empty).
+            for row in extension_variants(options.selection)
+                custom = join(FixedICRa1e4SparsityStudy.custom_extension_thresholds(row.name), ",")
+                println("$(row.name)\t$(row.strength)\t$(row.train ? "train" : "pool")\t$custom")
+            end
+        elseif options.print_variants
             for variant in selected_variants(options.selection, options.strengths)
                 println("$(variant.name)\t$(variant.strength)")
             end

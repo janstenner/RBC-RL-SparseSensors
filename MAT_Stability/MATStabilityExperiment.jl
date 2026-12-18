@@ -10,7 +10,7 @@ using SHA
 using Sockets
 using StableRNGs
 
-export MAT_CONFIGS, DEFAULT_EPISODES, DEFAULT_RESULTS_DIRECTORY, prepare_jobs,
+export MAT_CONFIGS, CONFIG_DISPLAY_NAMES, DEFAULT_EPISODES, DEFAULT_RESULTS_DIRECTORY, prepare_jobs,
        run_worker, seed_plan, result_path, plan_path
 
 const SCHEMA_VERSION = 1
@@ -19,12 +19,30 @@ const SEED_PLAN_MASTER = 20260730
 const REPLICATES = 1:5
 const DEFAULT_EPISODES = Dict(:fixed => 2_000, :varying => 4_000)
 
+# Cumulative ablation: each configuration switches on one more modification, in
+# the order of the paper (value branch, attention order, LayerNorm, mean tokens).
+# Paper names: Non-modified, Modified 1-4. `modified_half`/`modified_full` keep
+# their original internal names (Modified 3/4) so existing results stay valid.
 const MAT_CONFIGS = (
     (
         name = :python_like,
         useSeparateValueChain = false,
         useLayerNorm = true,
         useSelfAttentionFirst = true,
+        use_mus = false,
+    ),
+    (
+        name = :modified_value_branch,
+        useSeparateValueChain = true,
+        useLayerNorm = true,
+        useSelfAttentionFirst = true,
+        use_mus = false,
+    ),
+    (
+        name = :modified_attention_order,
+        useSeparateValueChain = true,
+        useLayerNorm = true,
+        useSelfAttentionFirst = false,
         use_mus = false,
     ),
     (
@@ -41,6 +59,14 @@ const MAT_CONFIGS = (
         useSelfAttentionFirst = false,
         use_mus = true,
     ),
+)
+
+const CONFIG_DISPLAY_NAMES = Dict(
+    :python_like => "Non-modified",
+    :modified_value_branch => "Modified 1",
+    :modified_attention_order => "Modified 2",
+    :modified_half => "Modified 3",
+    :modified_full => "Modified 4",
 )
 
 const REVISION_DIRECTORY = normpath(joinpath(@__DIR__, ".."))
@@ -219,8 +245,10 @@ function validate_plan(plan; verify_varying_trace::Bool = false)
     Int(plan["seed_plan_master"]) == SEED_PLAN_MASTER || error(
         "MAT-stability plan uses a different seed-plan master.",
     )
-    Symbol.(collect(plan["configs"])) == collect(getproperty.(MAT_CONFIGS, :name)) || error(
-        "MAT-stability plan has different configurations.",
+    # The configuration list does not enter the seeds or IC traces. Plans frozen
+    # before the two intermediate configurations were added list a subset.
+    issubset(Symbol.(collect(plan["configs"])), getproperty.(MAT_CONFIGS, :name)) || error(
+        "MAT-stability plan has unknown configurations.",
     )
     Int.(collect(plan["replicates"])) == collect(REPLICATES) || error(
         "MAT-stability plan has different replicates.",
@@ -387,6 +415,13 @@ function source_hashes(protocol::Symbol)
         "experiment_runner" => source_hash(@__FILE__),
     )
 end
+
+# Hashes that determine the trained model. The runner hash is recorded but not
+# compared, so adding configurations does not invalidate existing results.
+const PAIRING_HASH_KEYS = ("run_file", "agent_mat")
+
+pairing_hashes(hashes) = isnothing(hashes) ? nothing :
+    Dict(key => hashes[key] for key in PAIRING_HASH_KEYS)
 
 function run_parameter_snapshot()
     snapshot = Dict{String, Any}()
@@ -751,12 +786,24 @@ function validate_existing_result(metadata, protocol, replicate, config, seeds, 
         "Existing result is marked complete but contains " *
         "$(metadata.episodes_completed)/$episode_target episodes.",
     )
-    metadata.source_hashes == source_hashes(protocol) || return false
+    pairing_hashes(metadata.source_hashes) == pairing_hashes(source_hashes(protocol)) || error(
+        "Existing complete result $(protocol)/$(replicate)/$(config.name) was trained with " *
+        "a different run file or RL agent_mat.jl than the current checkout. Check out the " *
+        "RL commit of the existing results (b48263c) or pass --overwrite to retrain.",
+    )
     return true
+end
+
+function selected_configs(value)
+    value isa AbstractString || return collect(MAT_CONFIGS)
+    selection = strip(lowercase(value))
+    selection == "all" && return collect(MAT_CONFIGS)
+    return [config_for(name) for name in split(selection, ",") if !isempty(strip(name))]
 end
 
 function prepare_jobs(;
     protocol = :all,
+    configs = "all",
     results_directory::AbstractString = DEFAULT_RESULTS_DIRECTORY,
     dry_run::Bool = false,
     overwrite::Bool = false,
@@ -767,6 +814,7 @@ function prepare_jobs(;
         preview,
         verify_varying_trace = true,
     )
+    launch_configs = selected_configs(configs)
     result_root = dry_run ? joinpath(results_directory, "dry_run") : results_directory
     jobs = NamedTuple[]
     for selected_protocol in selected_protocols(protocol)
@@ -777,6 +825,9 @@ function prepare_jobs(;
                 run_seed = Int(entry.run_seed),
                 ic_seed = Int(entry.ic_seed),
             )
+            # Every existing complete result is validated, including those of
+            # configurations that are not launched. New jobs are therefore only
+            # prepared when they will be paired with results of the same code.
             for config in MAT_CONFIGS
                 path = result_path(result_root, selected_protocol, replicate, config.name)
                 complete = false
@@ -792,6 +843,7 @@ function prepare_jobs(;
                     )
                 end
                 complete && continue
+                any(c -> c.name === config.name, launch_configs) || continue
                 push!(jobs, (
                     protocol = selected_protocol,
                     replicate,

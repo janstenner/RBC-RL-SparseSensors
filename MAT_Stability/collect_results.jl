@@ -12,25 +12,23 @@ using .MATStabilityExperiment
 const CONFIG_NAMES = Tuple(config.name for config in MAT_CONFIGS)
 const PROTOCOLS = (:fixed, :varying)
 const FINAL_WINDOW = 100
-const CONFIG_DISPLAY_NAMES = Dict(
-    :python_like => "Non-modified",
-    :modified_half => "Modified 1",
-    :modified_full => "Modified 2",
+# Display names (Non-modified, Modified 1-4) come from MATStabilityExperiment.
+# Non-modified, Modified 3, and Modified 4 keep their previous colors.
+const CONFIG_RGB = Dict(
+    :python_like => (39, 125, 161),
+    :modified_value_branch => (67, 170, 139),
+    :modified_attention_order => (123, 94, 167),
+    :modified_half => (242, 161, 58),
+    :modified_full => (180, 26, 92),
 )
 const CONFIG_COLORS = Dict(
-    :python_like => "#277DA1",
-    :modified_half => "#F2A13A",
-    :modified_full => "#B41A5C",
+    name => @sprintf("#%02X%02X%02X", rgb...) for (name, rgb) in CONFIG_RGB
 )
 const CONFIG_RUN_COLORS = Dict(
-    :python_like => "rgba(39, 125, 161, 0.22)",
-    :modified_half => "rgba(242, 161, 58, 0.22)",
-    :modified_full => "rgba(180, 35, 97, 0.22)",
+    name => "rgba($(rgb[1]), $(rgb[2]), $(rgb[3]), 0.22)" for (name, rgb) in CONFIG_RGB
 )
 const CONFIG_RIBBON_COLORS = Dict(
-    :python_like => "rgba(39, 125, 161, 0.18)",
-    :modified_half => "rgba(242, 161, 58, 0.18)",
-    :modified_full => "rgba(180, 35, 97, 0.18)",
+    name => "rgba($(rgb[1]), $(rgb[2]), $(rgb[3]), 0.18)" for (name, rgb) in CONFIG_RGB
 )
 const PROTOCOL_DISPLAY_NAMES = Dict(:fixed => "Fixed IC", :varying => "Varying IC")
 const WINDOW = 50
@@ -176,11 +174,16 @@ function validate_pairing(records, protocol, replicate)
         end
     end
 
-    half_key = (protocol, replicate, :modified_half)
-    full_key = (protocol, replicate, :modified_full)
-    if haskey(records, half_key) && haskey(records, full_key)
-        records[half_key].full_initial_hash == records[full_key].full_initial_hash || error(
-            "modified_half and modified_full initial networks differ for " *
+    # All configurations with a separate value branch (Modified 1-4) have the
+    # same parameter set and must start from byte-identical complete networks.
+    value_branch_records = [
+        records[(protocol, replicate, config.name)]
+        for config in MAT_CONFIGS
+        if config.useSeparateValueChain && haskey(records, (protocol, replicate, config.name))
+    ]
+    for record in Iterators.drop(value_branch_records, 1)
+        record.full_initial_hash == first(value_branch_records).full_initial_hash || error(
+            "Value-branch configurations start from different initial networks for " *
             "$protocol replicate $replicate.",
         )
     end
@@ -778,7 +781,7 @@ function main(arguments = ARGS)
         collected_at = string(now()),
         results_directory = results_directory,
         complete_result_count = length(records),
-        maximum_design_result_count = 30,
+        maximum_design_result_count = length(PROTOCOLS) * 5 * length(CONFIG_NAMES),
         problems = problems,
         metrics = rows,
         generated_plots = plot_paths,

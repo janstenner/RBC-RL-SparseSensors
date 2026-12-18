@@ -6,6 +6,7 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 JULIA_BIN="${JULIA_BIN:-julia}"
 RESULTS_DIR="${MAT_STABILITY_RESULTS_DIR:-$SCRIPT_DIR/results}"
 PROTOCOL="all"
+CONFIGS="all"
 PREVIEW=false
 WORKER_DRY_RUN=false
 OVERWRITE=false
@@ -17,10 +18,13 @@ usage() {
 Usage: MAT_Stability/launch_tmux.sh [options]
 
 Creates one independent tmux worker per protocol, replicate, and MAT
-configuration. A complete launch starts 15 Fixed-IC and 15 Varying-IC workers.
+configuration. A complete launch starts 25 Fixed-IC and 25 Varying-IC workers;
+existing complete results are skipped.
 
 Options:
   --protocol all|fixed|varying  Default: all.
+  --configs LIST                Comma-separated MAT configurations or all
+                                (default). E.g. modified_value_branch,modified_attention_order.
   --results-dir PATH            Override the MAT Stability result directory.
   --preview                     Print the frozen plan and commands; start nothing.
   --dry-run-workers             Start zero-episode verification workers.
@@ -38,6 +42,11 @@ while (($#)); do
         --protocol)
             (($# >= 2)) || { echo "Missing value after --protocol." >&2; exit 2; }
             PROTOCOL="$2"
+            shift 2
+            ;;
+        --configs)
+            (($# >= 2)) || { echo "Missing value after --configs." >&2; exit 2; }
+            CONFIGS="$2"
             shift 2
             ;;
         --results-dir|--results_dir)
@@ -90,6 +99,7 @@ PREPARE=(
     "$JULIA_BIN" --startup-file=no "--project=$PROJECT_ROOT"
     "$SCRIPT_DIR/prepare_runs.jl"
     --protocol "$PROTOCOL"
+    --configs "$CONFIGS"
     --results-dir "$RESULTS_DIR"
     --jobs-file "$MANIFEST"
 )

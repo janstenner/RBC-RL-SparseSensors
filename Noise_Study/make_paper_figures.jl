@@ -14,6 +14,10 @@ include(joinpath(@__DIR__, "NoiseStudy.jl"))
 using .NoiseStudy
 
 const DEFAULT_NOISE_RESULTS = joinpath(@__DIR__, "results")
+# Varying-IC means over the 40 episodes of the extended test set, written
+# by Extended_Test_Set/summarize.jl.
+const DEFAULT_EXTENDED_SUMMARY = normpath(joinpath(@__DIR__, "..", "Extended_Test_Set", "results", "summary", "noise.csv"))
+const EXTENDED_OUTPUT_SUBDIRECTORY = "extended_test_set"
 const PAPER_PROTOCOLS = (:fixed, :varying)
 const PAPER_CONTROLLERS = (:expert, :c_match, :sparse)
 const PAPER_PLOT_CONTROLLERS = (:expert, :sparse, :c_match)
@@ -59,6 +63,7 @@ function usage(io::IO = stdout)
     Usage:
       julia --startup-file=no --project=. Noise_Study/make_paper_figures.jl \\
         [--experiment-id ID] [--results-dir PATH] [--output-dir PATH] [--check-only]
+        [--extended-test-set] [--extended-summary PATH]
 
     Without --experiment-id, the script independently selects the newest
     Noise-Study experiment directory available for Fixed and Varying IC.
@@ -67,6 +72,14 @@ function usage(io::IO = stdout)
     be created while the other protocol is still running. Each available
     protocol produces a separate paper-ready SVG and PDF noise-response plot,
     and the two frozen C_match masks are combined in one supplementary figure.
+
+    --extended-test-set replaces every Varying-IC value by the mean over the 40
+    episodes of the extended test set (10 basis states, `new_mean_40` in
+    --extended-summary, default Extended_Test_Set/results/summary/noise.csv).
+    The eight original episodes of that summary must reproduce the stored
+    Noise-Study worker means. Fixed IC is unchanged (it was not re-tested).
+    Outputs then go to <output>/extended_test_set/, so the original paper
+    outputs stay untouched. Design and file names are unchanged.
     """)
 end
 
@@ -84,6 +97,8 @@ function parse_arguments(arguments)
         "results_dir" => DEFAULT_NOISE_RESULTS,
         "output_dir" => nothing,
         "check_only" => false,
+        "extended_test_set" => false,
+        "extended_summary" => DEFAULT_EXTENDED_SUMMARY,
     )
     index = 1
     while index <= length(arguments)
@@ -93,6 +108,9 @@ function parse_arguments(arguments)
             return nothing
         elseif argument == "--check-only"
             options["check_only"] = true
+            index += 1
+        elseif argument == "--extended-test-set"
+            options["extended_test_set"] = true
             index += 1
         elseif startswith(argument, "--")
             index < length(arguments) || error("Missing value after $argument.")
@@ -119,11 +137,19 @@ function parse_arguments(arguments)
         varying_tag = get(experiments, :varying, "missing_varying")
         joinpath(results_root, "paper_tables", "fixed_$(fixed_tag)__varying_$(varying_tag)")
     end
+    extended_test_set = Bool(options["extended_test_set"])
+    extended_summary = abspath(string(options["extended_summary"]))
+    if extended_test_set
+        isfile(extended_summary) || error("Extended-test-set noise summary is missing: $extended_summary")
+        output = joinpath(output, EXTENDED_OUTPUT_SUBDIRECTORY)
+    end
     return (;
         results_root,
         experiments,
         output,
         check_only = Bool(options["check_only"]),
+        extended_test_set,
+        extended_summary,
     )
 end
 
@@ -322,6 +348,145 @@ function load_protocol_table(options, protocol::Symbol, experiment_id::String)
     return (; rows, long_rows, source_files, missing_results)
 end
 
+# --- extended Varying-IC test set (40 episodes) ---------------------------------
+
+const EXTENDED_CSV_CONTROLLERS = Dict("expert" => :expert, "sparse" => :sparse, "c_match" => :c_match)
+
+function split_csv_line(line)
+    fields = String[]
+    buffer = IOBuffer()
+    quoted = false
+    for character in line
+        if character == '"'
+            quoted = !quoted
+        elseif character == ',' && !quoted
+            push!(fields, String(take!(buffer)))
+        else
+            write(buffer, character)
+        end
+    end
+    push!(fields, String(take!(buffer)))
+    return fields
+end
+
+function parse_required(field, name, path)
+    isempty(field) && error("Empty $name in $path: the extended-test-set jobs of this entry are incomplete.")
+    return parse(Float64, field)
+end
+
+# (controller, noise level) => 40-episode mean and the 8-episode checks of summarize.jl.
+function load_extended_noise_summary(path)
+    lines = collect(eachline(path))
+    header = split_csv_line(first(lines))
+    column = Dict(name => index for (index, name) in enumerate(header))
+    for name in ("study", "ra", "label", "n_bases", "old_mean_8", "new_mean_8", "new_mean_40")
+        haskey(column, name) || error("Column $name is missing in $path.")
+    end
+    entries = Dict{Tuple{Symbol, Float64}, NamedTuple}()
+    for line in Iterators.drop(lines, 1)
+        isempty(strip(line)) && continue
+        fields = split_csv_line(line)
+        fields[column["study"]] == "noise" || continue
+        fields[column["ra"]] == "ra1e4" || error("Unexpected Rayleigh number in $path: $(fields[column["ra"]])")
+        label = fields[column["label"]]
+        matched = match(r"^(\w+) @ ([0-9.]+)$", label)
+        isnothing(matched) && error("Unexpected noise label '$label' in $path.")
+        haskey(EXTENDED_CSV_CONTROLLERS, matched[1]) || error("Unknown controller in noise label '$label'.")
+        level_index = findfirst(level -> isapprox(Float64(level), parse(Float64, matched[2]); atol = 1e-12), NOISE_LEVELS)
+        isnothing(level_index) && error("Noise level of '$label' is not a Noise-Study level.")
+        key = (EXTENDED_CSV_CONTROLLERS[matched[1]], Float64(NOISE_LEVELS[level_index]))
+        haskey(entries, key) && error("Duplicate noise entry '$label' in $path.")
+        entries[key] = (;
+            label,
+            n_bases = Int(parse_required(fields[column["n_bases"]], "n_bases", path)),
+            old_mean_8 = parse_required(fields[column["old_mean_8"]], "old_mean_8", path),
+            new_mean_8 = parse_required(fields[column["new_mean_8"]], "new_mean_8", path),
+            new_mean_40 = parse_required(fields[column["new_mean_40"]], "new_mean_40", path),
+        )
+    end
+    for controller in PAPER_CONTROLLERS, level in NOISE_LEVELS
+        haskey(entries, (controller, Float64(level))) || error("Missing extended noise entry $controller @ $level in $path.")
+    end
+    return entries
+end
+
+# Replaces every Varying-IC table value by the 40-episode mean. The first eight
+# extended episodes are the original test cases, so their mean must reproduce
+# the stored Noise-Study worker mean.
+function apply_extended_test_set(rows, long_rows, summary_path)
+    entries = load_extended_noise_summary(summary_path)
+    largest_difference = 0.0
+    new_rows = map(rows) do row
+        row.protocol === :varying || return row
+        values_by_level = Dict{Float64, Any}()
+        for level in NOISE_LEVELS
+            entry = entries[(row.controller, Float64(level))]
+            entry.n_bases == 10 || error("$(entry.label): expected 10 test basis states, found $(entry.n_bases).")
+            stored = row.values_by_level[Float64(level)]
+            if !ismissing(stored)
+                difference = max(abs(entry.new_mean_8 - stored), abs(entry.old_mean_8 - stored))
+                difference <= 1e-7 * abs(stored) || error(
+                    "$(entry.label): the eight original extended episodes ($(entry.new_mean_8)) do not reproduce the Noise-Study mean ($stored).",
+                )
+                largest_difference = max(largest_difference, difference)
+            end
+            values_by_level[Float64(level)] = entry.new_mean_40
+        end
+        return merge(row, (; values_by_level))
+    end
+    new_long_rows = map(long_rows) do row
+        row.protocol === :varying || return merge(row, (; test_set = "original"))
+        entry = entries[(row.controller, row.noise_level)]
+        return merge(row, (;
+            mean_test_state_nu = entry.new_mean_40,
+            case_count = 40,
+            episode_count = row.noise_level == 0 ? 40 : 40 * row.replicate_count,
+            test_set = "extended (10 basis states, 40 cases)",
+        ))
+    end
+    @printf("Extended test set: Varying IC uses 40-episode means; the 8 original episodes reproduce the Noise-Study means (largest difference %.1e).\n",
+        largest_difference)
+    return new_rows, new_long_rows
+end
+
+# Increase of the mean Nusselt number relative to the same controller without noise.
+function relative_increase_rows(rows)
+    return [(;
+        row.protocol,
+        row.candidate,
+        row.configuration,
+        increase = Dict(
+            Float64(level) => (ismissing(row.values_by_level[Float64(level)]) || ismissing(row.values_by_level[0.0]) ? missing :
+                100 * (row.values_by_level[Float64(level)] / row.values_by_level[0.0] - 1))
+            for level in NOISE_LEVELS
+        ),
+    ) for row in rows]
+end
+
+function write_relative_increase(output, rows)
+    path = joinpath(output, "table_1b_noise_relative_increase.csv")
+    increases = relative_increase_rows(rows)
+    open(path, "w") do io
+        println(io, join(vcat(["protocol", "candidate", "configuration"], collect(level_column.(NOISE_LEVELS))), ','))
+        for row in increases
+            fields = String[string(row.protocol), row.candidate, row.configuration]
+            append!(fields, (ismissing(row.increase[Float64(level)]) ? "NA" : @sprintf("%.4f", row.increase[Float64(level)]))
+                            for level in NOISE_LEVELS)
+            println(io, join(csv_escape.(fields), ','))
+        end
+    end
+    println("Increase of the mean Nusselt number over the same controller without noise (%):")
+    for row in increases
+        @printf("  %-8s %-20s", string(row.protocol), row.candidate)
+        for level in NOISE_LEVELS
+            value = row.increase[Float64(level)]
+            print(ismissing(value) ? "      NA" : @sprintf(" %+7.2f", value))
+        end
+        println()
+    end
+    return abspath(path)
+end
+
 function csv_escape(value)
     text = string(value)
     if occursin(',', text) || occursin('"', text) || occursin('\n', text)
@@ -341,7 +506,7 @@ function write_csv(output, rows)
     open(path, "w") do io
         headers = vcat(
             ["protocol", "experiment_id", "candidate", "configuration"],
-            level_column.(NOISE_LEVELS),
+            collect(level_column.(NOISE_LEVELS)),
         )
         println(io, join(headers, ','))
         for row in rows
@@ -358,7 +523,7 @@ function write_csv(output, rows)
     return abspath(path)
 end
 
-function write_markdown(output, rows, experiments)
+function write_markdown(output, rows, experiments; extended_summary = nothing)
     path = joinpath(output, "table_1_noise_robustness.md")
     open(path, "w") do io
         println(io, "# sensor-noise sensor-noise robustness")
@@ -381,6 +546,10 @@ function write_markdown(output, rows, experiments)
         println(io)
         println(io, "Each value is the mean of the stored per-episode `mean_state_nusselt` values over the complete available test set and all noise replicates. Lower is better. `NA` denotes a worker result that was not complete when the table was created.")
         println(io)
+        if !isnothing(extended_summary)
+            println(io, "Varying IC uses the extended test set: 10 basis states, 40 test cases, each mean over all cases and noise replicates (`new_mean_40` in `$(replace(extended_summary, '\\' => '/'))`). Fixed IC is the original single test case.")
+            println(io)
+        end
         for protocol in PAPER_PROTOCOLS
             haskey(experiments, protocol) || continue
             println(io, "- $(protocol): experiment `$(experiments[protocol])`")
@@ -700,6 +869,10 @@ function main(arguments = ARGS)
         append!(missing_results, loaded.missing_results)
     end
     isempty(rows) && error("No Noise-Study table rows could be assembled.")
+    if options.extended_test_set
+        rows, long_rows = apply_extended_test_set(rows, long_rows, options.extended_summary)
+        push!(source_files, options.extended_summary)
+    end
     c_match_masks = load_c_match_masks()
     for selected in values(c_match_masks)
         push!(source_files, selected.selection_path)
@@ -711,7 +884,9 @@ function main(arguments = ARGS)
     end
     mkpath(options.output)
     csv_path = write_csv(options.output, rows)
-    markdown_path = write_markdown(options.output, rows, options.experiments)
+    markdown_path = write_markdown(options.output, rows, options.experiments;
+        extended_summary = options.extended_test_set ? options.extended_summary : nothing)
+    relative_increase_path = write_relative_increase(options.output, rows)
     figure_paths = write_robustness_plot(options.output, rows)
     c_match_mask_paths = write_c_match_mask_plot(options.output, c_match_masks)
     provenance_path = write_provenance(options.output, source_files, options.experiments)
@@ -726,6 +901,8 @@ function main(arguments = ARGS)
         missing_results,
         csv_path,
         markdown_path,
+        relative_increase_path,
+        test_set = options.extended_test_set ? "varying: extended (10 basis states, 40 cases); fixed: original" : "original",
         figure_paths,
         c_match_mask_paths,
         provenance_path,

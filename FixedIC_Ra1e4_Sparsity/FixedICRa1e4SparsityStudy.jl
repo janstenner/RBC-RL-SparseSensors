@@ -10,6 +10,8 @@ export FIXED_SPARSITY_SCHEMA_VERSION, FIXED_SPARSITY_MASTER_SEED, FIXED_SPARSITY
        FIXED_SPARSITY_VALIDATION_BATCH_SIZE, FIXED_SPARSITY_LEARNING_RATE, FIXED_SPARSITY_EVALUATION_INTERVAL,
        FIXED_SPARSITY_RESUME_INTERVAL, FIXED_SPARSITY_GARBAGE_COLLECTION_INTERVAL, FIXED_SPARSITY_REPLICATES,
        FIXED_SPARSITY_THRESHOLDS, FIXED_SPARSITY_QUALITY_THRESHOLD, FIXED_SPARSITY_CONFIGURATION_NAMES, FIXED_SPARSITY_STRENGTH_GRIDS,
+       FIXED_SPARSITY_EXTENSION_GRIDS, FIXED_SPARSITY_EXTENSION_THRESHOLDS, FIXED_SPARSITY_EXTENSION_ANALYSIS,
+       extension_variants, extension_thresholds,
        configuration, normalize_configuration, normalize_experiment_id, seed_plan, seed_plan_hash,
        selected_variants, resolved_thresholds, study_jobs, job_for, run_directory, analysis_directory,
        status_path, analysis_status_path, atomic_save, load_status, write_status!,
@@ -52,6 +54,23 @@ const FIXED_SPARSITY_STRENGTH_GRIDS = Dict(
     "growl-gc" => (0.000048, 0.00012, 0.0003),         # inherited default: 0.00006
     "growl-sc" => (0.000096, 0.00024, 0.0006),         # inherited default: 0.00006
 )
+
+# Baseline extension (launch_tmux.sh --extension): additional strengths for the Group
+# Lasso and GrOWL baselines whose selected candidates lay at the edge of the
+# original grids. Only these strengths are trained; the extension analysis pools
+# them with the original grid in `FIXED_SPARSITY_EXTENSION_ANALYSIS`, so the paper
+# `analysis` directories stay untouched.
+const FIXED_SPARSITY_EXTENSION_GRIDS = Dict(
+    "group-lasso-gc" => (0.0005, 0.00125),
+    "growl-gc" => (0.00019, 0.00075),
+)
+# Nonzero mask thresholds of the original launch where it deviated from the
+# defaults (growl-gc is launched with --threshold 0.02 0.04 0.08). Extension
+# runs must reuse them so that original and extension strengths stay comparable.
+const FIXED_SPARSITY_EXTENSION_THRESHOLDS = Dict(
+    "growl-gc" => (0.02, 0.04, 0.08),
+)
+const FIXED_SPARSITY_EXTENSION_ANALYSIS = "analysis_extended"
 
 const FIXED_SPARSITY_CONFIGURATIONS = Dict(
     "go-gc" => (method = :go, grouping = :grouped_channels, group_channels = true),
@@ -134,6 +153,30 @@ function selected_variants(selection = "all", strengths = Float64[])
     return [(name, strength = value) for value in values]
 end
 
+function extension_variants(selection = "all")
+    names = if lowercase(string(selection)) == "all"
+        [name for name in FIXED_SPARSITY_CONFIGURATION_NAMES if haskey(FIXED_SPARSITY_EXTENSION_GRIDS, name)]
+    else
+        name = normalize_configuration(selection)
+        haskey(FIXED_SPARSITY_EXTENSION_GRIDS, name) || throw(ArgumentError(
+            "Configuration '$name' has no extension grid. Available: $(join(sort!(collect(keys(FIXED_SPARSITY_EXTENSION_GRIDS))), ", ")).",
+        ))
+        [name]
+    end
+    rows = NamedTuple{(:name, :strength, :train), Tuple{String, Float64, Bool}}[]
+    for name in names
+        original = Float64.(collect(FIXED_SPARSITY_STRENGTH_GRIDS[name]))
+        extension = Float64.(collect(FIXED_SPARSITY_EXTENSION_GRIDS[name]))
+        isempty(intersect(original, extension)) || error("Extension strengths of $name repeat original strengths.")
+        append!(rows, [(name = name, strength = value, train = false) for value in original])
+        append!(rows, [(name = name, strength = value, train = true) for value in extension])
+    end
+    return rows
+end
+
+custom_extension_thresholds(name) = Float64.(collect(get(FIXED_SPARSITY_EXTENSION_THRESHOLDS, normalize_configuration(name), ())))
+extension_thresholds(name) = resolved_thresholds(custom_extension_thresholds(name))
+
 function job_for(experiment_id, configuration_name, strength::Real, replicate::Integer; updates::Integer = FIXED_SPARSITY_UPDATES)
     experiment = normalize_experiment_id(experiment_id)
     name = normalize_configuration(configuration_name)
@@ -166,11 +209,11 @@ function study_jobs(experiment_id, selection = "all", strengths = Float64[]; upd
 end
 
 run_directory(results_root::AbstractString, job) = joinpath(abspath(results_root), job.relative_path)
-analysis_directory(results_root::AbstractString, experiment_id, configuration_name) =
-    joinpath(abspath(results_root), normalize_experiment_id(experiment_id), normalize_configuration(configuration_name), "analysis")
+analysis_directory(results_root::AbstractString, experiment_id, configuration_name, name::AbstractString = "analysis") =
+    joinpath(abspath(results_root), normalize_experiment_id(experiment_id), normalize_configuration(configuration_name), name)
 status_path(results_root::AbstractString, job) = joinpath(run_directory(results_root, job), "status.jld2")
-analysis_status_path(results_root::AbstractString, experiment_id, configuration_name) =
-    joinpath(analysis_directory(results_root, experiment_id, configuration_name), "status.jld2")
+analysis_status_path(results_root::AbstractString, experiment_id, configuration_name, name::AbstractString = "analysis") =
+    joinpath(analysis_directory(results_root, experiment_id, configuration_name, name), "status.jld2")
 
 function atomic_save(path::AbstractString; entries...)
     mkpath(dirname(path))
